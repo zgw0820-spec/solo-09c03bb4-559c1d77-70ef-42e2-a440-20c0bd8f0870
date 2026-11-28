@@ -231,3 +231,168 @@ fetch("/api/health")
   });
 
 setInterval(poll, 650);
+
+// ---------------------------------------------------------------------------
+// Session-ticket resumption drill (handshake only)
+// ---------------------------------------------------------------------------
+
+let currentTicketDrillId = null;
+let ticketControlsBusy = false;
+
+const ticketResultText = {
+  resumption: "恢复会话",
+  full: "完整握手",
+  failed: "握手失败",
+};
+
+const ticketStatusText = {
+  queued: "排队中",
+  running: "进行中",
+  completed: "完成",
+  failed: "失败",
+};
+
+function setTicketControlsDisabled(disabled) {
+  ticketControlsBusy = disabled;
+  ["btnTicketStart", "btnTicketUnknown", "btnTicketExpired"].forEach((id) => {
+    $(id).disabled = disabled;
+  });
+}
+
+function formatTime(value) {
+  if (!value) return "—";
+  return new Date(value).toLocaleTimeString("zh-CN", { hour12: false });
+}
+
+function formatDateTime(value) {
+  if (!value) return "—";
+  const d = new Date(value);
+  return Number.isNaN(d.getTime()) ? String(value) : d.toLocaleString("zh-CN", { hour12: false });
+}
+
+async function startTicketDrill(overrides = {}) {
+  if (ticketControlsBusy) return;
+  setTicketControlsDisabled(true);
+  $("ticketDrillStatus").textContent = "创建中…";
+  $("ticketDrillStatus").className = "badge running";
+  const payload = {
+    do_parallel: true,
+    do_reuse_after_restart: true,
+    do_unknown_ticket: false,
+    do_expired_ticket: false,
+    ...overrides,
+  };
+  try {
+    const response = await fetch("/api/ticket-drills", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}: ${await response.text()}`);
+    const drill = await response.json();
+    currentTicketDrillId = drill.drill_id;
+    renderTicketDrill(drill);
+  } catch (error) {
+    $("ticketDrillStatus").textContent = "启动失败";
+    $("ticketDrillStatus").className = "badge failed";
+    $("ticketEventLog").innerHTML = `<div class="log-line"><span class="log-kind">error</span><span>${String(error.message).replaceAll("<", "&lt;")}</span></div>`;
+    setTicketControlsDisabled(false);
+  }
+}
+
+function renderTicketAttempts(attempts) {
+  const box = $("ticketAttempts");
+  if (!attempts?.length) {
+    box.innerHTML = '<p class="muted">暂无握手尝试。</p>';
+    return;
+  }
+  box.innerHTML = attempts
+    .map((attempt) => {
+      const result = attempt.result || "pending";
+      const label = ticketResultText[result] || (result === "pending" ? "进行中…" : result);
+      return `<article class="ticket-attempt ${result}">
+        <div class="top">
+          <span class="attempt-label">${String(attempt.label).replaceAll("<", "&lt;")}</span>
+          <span class="attempt-result">${label}</span>
+        </div>
+        <div class="meta">
+          阶段 ${String(attempt.phase).replaceAll("<", "&lt;")} ·
+          耗时 ${attempt.duration_ms ?? "—"} ms
+          ${attempt.ticket_id ? `<br />票据 ${String(attempt.ticket_id).slice(0, 20)}…` : ""}
+          ${attempt.error ? `<br /><span class="attempt-error">${String(attempt.error).replaceAll("<", "&lt;")}</span>` : ""}
+        </div>
+      </article>`;
+    })
+    .join("");
+}
+
+function renderServerHandshakes(handshakes) {
+  const box = $("ticketServerLog");
+  if (!handshakes?.length) {
+    box.innerHTML = '<p class="muted">接收端暂未上报握手记录。</p>';
+    return;
+  }
+  box.innerHTML = handshakes
+    .slice(0, 12)
+    .map((hs) => {
+      const kind = hs.session_resumed ? "resumption" : "full";
+      return `<div class="server-hs ${kind}">
+        <span class="hs-badge">${ticketResultText[kind]}</span>
+        <span class="hs-time">${formatTime(hs.ts * 1000)}</span>
+        <span class="hs-meta">票据状态：${hs.ticket_status ?? "无票据"} · 对端：${hs.peer ?? "—"}</span>
+      </div>`;
+    })
+    .join("");
+}
+
+function renderTicketDrill(drill) {
+  const badge = $("ticketDrillStatus");
+  badge.textContent = ticketStatusText[drill.status] || drill.status;
+  badge.className = `badge ${drill.status === "completed" ? "completed" : drill.status === "failed" ? "failed" : "running"}`;
+
+  $("ticketId").textContent = drill.ticket_id ? `${drill.ticket_id.slice(0, 24)}…` : "—";
+  $("ticketIssuedAt").textContent = formatDateTime(drill.ticket_issued_at);
+  $("ticketNotValidAfter").textContent = formatDateTime(drill.ticket_not_valid_after);
+  const serverTicket = drill.server_ticket || {};
+  $("ticketServerStatus").textContent = serverTicket.status ?? "—";
+  $("ticketRestartMode").textContent = drill.restart_mode ?? "—";
+  $("ticketRestartCount").textContent = String(drill.restarts?.length ?? 0);
+
+  renderTicketAttempts(drill.attempts || []);
+  renderServerHandshakes(drill.server_handshakes || []);
+
+  const lines = (drill.events || []).slice(-80);
+  $("ticketEventLog").innerHTML = lines
+    .map((event) => {
+      const time = new Date(event.ts * 1000).toLocaleTimeString("zh-CN", { hour12: false });
+      const message = String(event.message || "").replaceAll("<", "&lt;");
+      return `<div class="log-line"><span class="log-time">${time}</span><span class="log-kind">${event.kind}</span><span>${message}</span></div>`;
+    })
+    .join("");
+  $("ticketEventLog").scrollTop = $("ticketEventLog").scrollHeight;
+
+  if (["completed", "failed"].includes(drill.status)) {
+    setTicketControlsDisabled(false);
+  }
+}
+
+async function pollTicketDrill() {
+  if (!currentTicketDrillId) return;
+  try {
+    const response = await fetch(`/api/ticket-drills/${currentTicketDrillId}`, { cache: "no-store" });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    renderTicketDrill(await response.json());
+  } catch (error) {
+    // Receiver may be restarting; keep the last rendered state and retry.
+  }
+}
+
+$("btnTicketStart").addEventListener("click", () => startTicketDrill());
+$("btnTicketUnknown").addEventListener("click", () =>
+  startTicketDrill({ do_unknown_ticket: true, label: "附加未知票据场景" })
+);
+$("btnTicketExpired").addEventListener("click", () =>
+  startTicketDrill({ do_expired_ticket: true, label: "附加过期票据场景" })
+);
+
+setInterval(pollTicketDrill, 700);

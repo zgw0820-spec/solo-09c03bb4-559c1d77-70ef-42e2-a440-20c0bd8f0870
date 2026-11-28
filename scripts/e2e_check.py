@@ -96,6 +96,74 @@ def tail_log(path: Path, lines: int = 120) -> str:
         return f"<could not read log {path}: {exc}>"
 
 
+def run_ticket_drill(base: str, extra: Dict[str, Any] | None = None) -> Dict[str, Any]:
+    payload = {
+        "do_parallel": True,
+        "do_reuse_after_restart": True,
+        "do_unknown_ticket": bool(extra),
+        "do_expired_ticket": bool(extra),
+        "handshake_timeout_ms": 8000,
+        "health_timeout_ms": 25000,
+    }
+    if extra:
+        payload.update(extra)
+    created = httpx.post(f"{base}/api/ticket-drills", json=payload, timeout=5).json()
+    drill_id = created["drill_id"]
+    deadline = time.monotonic() + 90
+    last: Dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        last = httpx.get(f"{base}/api/ticket-drills/{drill_id}", timeout=5).json()
+        if last.get("status") in {"completed", "failed"}:
+            return last
+        time.sleep(0.3)
+    raise AssertionError(
+        f"ticket drill timed out: {json.dumps(last, ensure_ascii=False)[:4000]}"
+    )
+
+
+def assert_ticket_drill(drill: Dict[str, Any]) -> Dict[str, Any]:
+    assert drill["status"] == "completed", drill.get("error") or json.dumps(
+        drill, ensure_ascii=False
+    )[:5000]
+    attempts = {item["phase"]: item for item in drill["attempts"]}
+
+    # 1. the ticket-acquiring handshake is a full handshake and yields a ticket
+    obtain = attempts["obtain_ticket"]
+    assert obtain["result"] == "full", obtain
+    assert drill["ticket_id"], drill
+    assert drill["ticket_not_valid_after"], drill
+
+    # 2. exactly one of the two parallel attempts resumes, the other is full
+    parallel = [attempts["parallel_a"], attempts["parallel_b"]]
+    results = sorted(item["result"] for item in parallel)
+    assert results == ["full", "resumption"], parallel
+    assert all(item["error"] is None for item in parallel), parallel
+
+    # 3. after the second restart, the consumed ticket still yields a full handshake
+    reused = attempts["reuse_after_second_restart"]
+    assert reused["result"] == "full", reused
+    assert reused["session_resumed"] is False, reused
+
+    # 4. two receiver restarts really happened
+    assert len(drill["restarts"]) == 2, drill["restarts"]
+
+    # Cross-check against the receiver's authoritative handshake/ticket view.
+    server_handshakes = drill.get("server_handshakes") or []
+    assert len(server_handshakes) >= 4, server_handshakes
+    resumed = [hs for hs in server_handshakes if hs.get("session_resumed")]
+    assert len(resumed) == 1, server_handshakes
+    server_ticket = drill.get("server_ticket") or {}
+    assert server_ticket.get("status") == "used", server_ticket
+    return {
+        "ticket_id": drill["ticket_id"],
+        "parallel_results": results,
+        "reuse_result": reused["result"],
+        "restarts": drill["restarts"],
+        "server_ticket_status": server_ticket.get("status"),
+        "resumed_handshakes": len(resumed),
+    }
+
+
 def run_scenario(web_port: int, loss_rate: float, label: str) -> Dict[str, Any]:
     base = f"http://127.0.0.1:{web_port}"
     payload = {
@@ -250,6 +318,11 @@ def main() -> int:
             "SERVER_STATUS_URL": f"http://127.0.0.1:{server_http}",
             "RELAY_QUIC_HOST": "127.0.0.1",
             "RELAY_QUIC_PORT": str(relay_udp),
+            # Ticket drill connects to the receiver QUIC endpoint directly.
+            "TICKET_QUIC_HOST": "127.0.0.1",
+            "TICKET_QUIC_PORT": str(quic_udp),
+            "QUIC_SERVER_DIRECT_PORT": str(quic_udp),
+            "RECEIVER_RESTART_MODE": "http",
         }
     )
 
@@ -294,6 +367,32 @@ def main() -> int:
             duplicate_idempotency_check(quic_udp, f"http://127.0.0.1:{server_http}")
         )
 
+        # Session-ticket resumption drill: two receiver restarts, parallel
+        # reconnects with one ticket, reuse after second restart, plus the
+        # unknown/expired ticket control cases in the second run.
+        ticket_base = f"http://127.0.0.1:{web_http}"
+        ticket_main = run_ticket_drill(ticket_base)
+        ticket_summary = assert_ticket_drill(ticket_main)
+        ticket_extra_drill = run_ticket_drill(
+            ticket_base,
+            {"do_unknown_ticket": True, "do_expired_ticket": True},
+        )
+        extra_attempts = {item["phase"]: item for item in ticket_extra_drill["attempts"]}
+        assert extra_attempts["unknown_ticket"]["result"] == "full", extra_attempts
+        assert extra_attempts["expired_ticket"]["result"] == "full", extra_attempts
+        ticket_summary["unknown_ticket_result"] = "full"
+        ticket_summary["expired_ticket_result"] = "full"
+
+        # Directly verify the receiver-side ticket API as well.
+        tickets_view = httpx.get(
+            f"http://127.0.0.1:{server_http}/tickets", timeout=5
+        ).json()
+        assert tickets_view["ticket_count"] >= 1, tickets_view
+        handshakes_view = httpx.get(
+            f"http://127.0.0.1:{server_http}/handshakes", timeout=5
+        ).json()["handshakes"]
+        assert any(hs["session_resumed"] for hs in handshakes_view), handshakes_view
+
         summary = {
             "run_dir": str(run_dir),
             "success": {
@@ -319,6 +418,7 @@ def main() -> int:
                 "dropped_s2c": relay.get("dropped_s2c"),
             },
             "duplicate_idempotency": duplicate,
+            "ticket_resumption": ticket_summary,
         }
         print("E2E_OK")
         print(json.dumps(summary, ensure_ascii=False, indent=2))

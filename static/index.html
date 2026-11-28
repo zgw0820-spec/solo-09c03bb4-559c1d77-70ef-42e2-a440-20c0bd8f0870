@@ -137,10 +137,52 @@
         <h2>事件日志</h2>
         <div class="log" id="eventLog" aria-live="polite"></div>
       </section>
+
+      <section class="panel ticket-panel" id="ticketDrillPanel">
+        <div class="panel-title-row">
+          <div>
+            <h2>会话票据恢复演练（只做握手）</h2>
+            <p class="muted">
+              真实握手取票 → 重启接收端 → 同一张票并行发起两次新连接 → 再次重启后再次用票。
+              票据有效且未用时仅一次恢复会话，其余在同一次连接尝试内完成完整握手。
+            </p>
+          </div>
+          <span class="badge idle" id="ticketDrillStatus">尚未开始</span>
+        </div>
+
+        <div class="ticket-controls">
+          <button class="primary" id="btnTicketStart" type="button">开始票据演练（取票→重启→并行重连→再重启再用票）</button>
+          <button class="secondary-inline" id="btnTicketUnknown" type="button">附加：服务端查不到的票据</button>
+          <button class="secondary-inline" id="btnTicketExpired" type="button">附加：已过期票据</button>
+        </div>
+
+        <div class="ticket-meta" id="ticketMeta">
+          <div><span>票据 ID</span><strong id="ticketId">—</strong></div>
+          <div><span>签发时间</span><strong id="ticketIssuedAt">—</strong></div>
+          <div><span>有效期至</span><strong id="ticketNotValidAfter">—</strong></div>
+          <div><span>服务端登记状态</span><strong id="ticketServerStatus">—</strong></div>
+          <div><span>重启方式</span><strong id="ticketRestartMode">—</strong></div>
+          <div><span>重启次数</span><strong id="ticketRestartCount">0</strong></div>
+        </div>
+
+        <h3>每次连接的握手结果</h3>
+        <div class="ticket-attempts" id="ticketAttempts">
+          <p class="muted">开始后这里显示每次连接是“恢复会话 / 完整握手 / 握手失败”。</p>
+        </div>
+
+        <h3>接收端权威握手记录</h3>
+        <div class="ticket-server-log" id="ticketServerLog">
+          <p class="muted">等待接收端返回握手记录。</p>
+        </div>
+
+        <h3>演练事件</h3>
+        <div class="log ticket-log" id="ticketEventLog" aria-live="polite"></div>
+      </section>
     </main>
 
     <footer>
       判定口径：切换成功必须看到服务端 <code>validated_ports</code> 包含新源端口；超时未看到则 relay 回退旧端口。
+      票据演练以接收端 <code>/handshakes</code> 的 <code>session_resumed</code> 与票据登记状态为准，只做握手，不发送应用数据。
     </footer>
 
     <script src="/static/app.js"></script>

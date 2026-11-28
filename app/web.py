@@ -17,6 +17,10 @@ from .manager import (
     StartDrillRequest,
     manager,
 )
+from .ticket_drill import (
+    TicketDrillRequest,
+    ticket_drill_manager,
+)
 
 
 HTTP_HOST = os.getenv("HTTP_HOST", "0.0.0.0")
@@ -28,7 +32,9 @@ STATIC_DIR = BASE_DIR / "static"
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await manager.startup()
+    await ticket_drill_manager.startup()
     yield
+    await ticket_drill_manager.shutdown()
     await manager.shutdown()
 
 
@@ -119,6 +125,63 @@ async def get_drill(drill_id: str) -> Dict[str, Any]:
         except httpx.HTTPError as exc:
             snapshot["relay_error"] = str(exc)
 
+    return snapshot
+
+
+# ---------------------------------------------------------------------------
+# Session-ticket resumption drill (handshake only)
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/ticket-drills")
+async def create_ticket_drill(req: TicketDrillRequest) -> Dict[str, Any]:
+    record = ticket_drill_manager.create_drill(req)
+    return record.snapshot()
+
+
+@app.get("/api/ticket-drills")
+async def list_ticket_drills() -> Dict[str, Any]:
+    return {
+        "ticket_drills": [
+            {
+                "drill_id": record.drill_id,
+                "status": record.status,
+                "phase": record.phase,
+                "created_at": record.created_at,
+                "restart_mode": record.restart_mode,
+            }
+            for record in reversed(list(ticket_drill_manager.records.values()))
+        ]
+    }
+
+
+@app.get("/api/ticket-drills/{drill_id}")
+async def get_ticket_drill(drill_id: str) -> Dict[str, Any]:
+    try:
+        record = ticket_drill_manager.get(drill_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="ticket drill not found")
+    snapshot = record.snapshot()
+    # Attach the receiver's authoritative handshake log when reachable.
+    if ticket_drill_manager.http is not None:
+        try:
+            response = await ticket_drill_manager.http.get(
+                f"{SERVER_STATUS_URL}/handshakes", params={"limit": 30}, timeout=1.5
+            )
+            if response.status_code == 200:
+                snapshot["server_handshakes"] = response.json().get("handshakes", [])
+        except httpx.HTTPError as exc:
+            snapshot["server_handshakes_error"] = str(exc)
+        try:
+            response = await ticket_drill_manager.http.get(
+                f"{SERVER_STATUS_URL}/tickets", timeout=1.5
+            )
+            if response.status_code == 200:
+                snapshot["server_ticket_store"] = response.json()
+        except httpx.HTTPError as exc:
+            snapshot["server_ticket_store_error"] = str(exc)
+        if ticket_drill_manager.restarter is not None:
+            snapshot["restart_backend"] = await ticket_drill_manager.restarter.describe()
     return snapshot
 
 

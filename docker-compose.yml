@@ -10,6 +10,8 @@ services:
       QUIC_HOST: "0.0.0.0"
       QUIC_PORT: "4433"
       DATA_DIR: "/data"
+      TICKET_STORE_PATH: "/data/tickets/ticket-store.json"
+      TICKET_LIFETIME_SECONDS: "86400"
     volumes:
       - drill-data:/data
     expose:
@@ -26,6 +28,8 @@ services:
       retries: 10
       start_period: 3s
     init: true
+    labels:
+      com.docker.compose.service: quic-server
 
   relay:
     build:
@@ -69,8 +73,19 @@ services:
       SERVER_STATUS_URL: "http://quic-server:8081"
       RELAY_QUIC_HOST: "relay"
       RELAY_QUIC_PORT: "8443"
+      # Ticket resumption drill dials the receiver QUIC endpoint directly.
+      TICKET_QUIC_HOST: "quic-server"
+      TICKET_QUIC_PORT: "4433"
+      QUIC_SERVER_DIRECT_PORT: "4433"
+      DOCKER_SOCKET: "/var/run/docker.sock"
+      DOCKER_SERVER_LABEL: "quic-server"
+      RECEIVER_RESTART_MODE: "auto"
     ports:
       - "8080:8080"
+    volumes:
+      # Allows the orchestrator to restart the quic-server container via the
+      # Docker Engine API for the post-maintenance resumption drill.
+      - /var/run/docker.sock:/var/run/docker.sock
     depends_on:
       quic-server:
         condition: service_healthy

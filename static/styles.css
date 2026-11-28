@@ -197,6 +197,63 @@ input {
 .log-kind { color: #9ab4ff; font-weight: 800; }
 footer { padding: 0 clamp(18px,4vw,56px) 30px; color: var(--muted); font-size: 13px; }
 
+/* Session-ticket drill panel */
+.ticket-panel { grid-column: 1 / -1; }
+.ticket-panel h3 { margin-top: 18px; }
+.ticket-controls { display: flex; flex-wrap: wrap; gap: 10px; margin: 14px 0; }
+.secondary-inline { background: #eef2ff; color: var(--primary-dark); padding: 12px 14px; }
+.ticket-meta {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+  margin-bottom: 8px;
+}
+.ticket-meta > div {
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 12px;
+  background: #fbfcfe;
+  min-width: 0;
+}
+.ticket-meta span { display: block; color: var(--muted); font-size: 12px; font-weight: 800; margin-bottom: 6px; }
+.ticket-meta strong { display: block; font-size: 14px; word-break: break-all; }
+.ticket-attempts { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 10px; }
+.ticket-attempt {
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 13px;
+  background: #fbfcfe;
+}
+.ticket-attempt .top { display: flex; justify-content: space-between; gap: 8px; align-items: center; font-weight: 900; }
+.attempt-result { font-size: 12px; border-radius: 999px; padding: 5px 10px; background: #e4e7ec; color: #344054; }
+.ticket-attempt.resumption { border-color: #84ebb4; }
+.ticket-attempt.resumption .attempt-result { background: var(--success-bg); color: var(--success); }
+.ticket-attempt.full { border-color: #b9c8f7; }
+.ticket-attempt.full .attempt-result { background: #dbeafe; color: #1849a9; }
+.ticket-attempt.failed { border-color: #fda29b; }
+.ticket-attempt.failed .attempt-result { background: var(--danger-bg); color: var(--danger); }
+.ticket-attempt .meta { margin-top: 8px; color: var(--muted); font-size: 12px; line-height: 1.55; word-break: break-word; }
+.attempt-error { color: var(--danger); }
+.ticket-server-log { display: grid; gap: 8px; }
+.server-hs {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 10px 12px;
+  background: #fbfcfe;
+  font-size: 13px;
+  flex-wrap: wrap;
+}
+.hs-badge { border-radius: 999px; padding: 4px 10px; font-weight: 900; font-size: 12px; }
+.server-hs.resumption .hs-badge { background: var(--success-bg); color: var(--success); }
+.server-hs.full .hs-badge { background: #dbeafe; color: #1849a9; }
+.hs-time { color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.hs-meta { color: var(--muted); word-break: break-all; }
+.ticket-log { height: 200px; }
+.badge.completed { background: var(--success-bg); color: var(--success); }
+
 @media (max-width: 1100px) {
   .layout { grid-template-columns: 1fr; }
   .controls { grid-row: auto; }

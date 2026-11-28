@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import functools
 import hashlib
 import json
 import os
@@ -16,10 +15,12 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 from aioquic.asyncio import QuicConnectionProtocol, serve
+from aioquic.quic import events as quic_events
 from aioquic.quic.configuration import QuicConfiguration
 
 from .cert_utils import ensure_self_signed_cert
 from .framing import ALPN_PROTOCOL, read_frame
+from .tickets import TicketStore, TICKET_LIFETIME_SECONDS
 
 
 DATA_DIR = Path(os.getenv("DATA_DIR", "./data"))
@@ -27,6 +28,9 @@ QUIC_HOST = os.getenv("QUIC_HOST", "0.0.0.0")
 QUIC_PORT = int(os.getenv("QUIC_PORT", "4433"))
 HTTP_HOST = os.getenv("HTTP_HOST", "0.0.0.0")
 HTTP_PORT = int(os.getenv("HTTP_PORT", "8081"))
+TICKET_STORE_PATH = Path(
+    os.getenv("TICKET_STORE_PATH", str(DATA_DIR / "tickets" / "ticket-store.json"))
+)
 
 
 class DrillInitRequest(BaseModel):
@@ -387,17 +391,97 @@ class ServerState:
 
 
 server_state = ServerState(DATA_DIR)
+ticket_store = TicketStore(TICKET_STORE_PATH, lifetime_seconds=TICKET_LIFETIME_SECONDS)
+# Increments whenever the QUIC listener is re-bound in-process; distinct from
+# ticket_store.restart_count, which counts full process restarts (file reloads).
+listener_restart_count = 0
 
 
 class ObservedQuicProtocol(QuicConnectionProtocol):
+    """QUIC protocol that records path observations and handshake kind.
+
+    ``HandshakeCompleted.session_resumed`` is the authoritative signal of
+    whether TLS session resumption was used for this connection. The factory
+    below wraps the *connection-level* ticket fetcher so the identity presented
+    by the peer is remembered on this protocol instance. Wrapping at connection
+    level is required because a new server connection is created and its first
+    Initial packet (including ClientHello processing) is handled inside a
+    single ``datagram_received`` call, and ``QuicConnection._initialize``
+    copies the connection-level fetcher onto the TLS context during that
+    handling.
+    """
+
     def __init__(self, *args: Any, state: Optional[ServerState] = None, **kwargs: Any):
         super().__init__(*args, **kwargs)
         self.server_state = state
+        self._handshake_logged = False
+        self.presented_ticket_id: Optional[str] = None
+        self._install_observing_fetcher()
+
+    def _install_observing_fetcher(self) -> None:
+        original_fetcher = self._quic._session_ticket_fetcher  # noqa: SLF001
+        if original_fetcher is None or getattr(
+            original_fetcher, "_drill_protocol", None
+        ) is self:
+            return
+        protocol = self
+
+        def _observing_fetcher(identity: bytes) -> Any:
+            protocol.presented_ticket_id = identity.hex()
+            return original_fetcher(identity)
+
+        _observing_fetcher._drill_protocol = self  # type: ignore[attr-defined]
+        self._quic._session_ticket_fetcher = _observing_fetcher  # noqa: SLF001
+
+    def quic_event_received(self, event: quic_events.QuicEvent) -> None:
+        super().quic_event_received(event)
+        if isinstance(event, quic_events.HandshakeCompleted) and not self._handshake_logged:
+            self._handshake_logged = True
+            self._record_handshake(event)
+
+    def _record_handshake(self, event: quic_events.HandshakeCompleted) -> None:
+        try:
+            connection_id = self._quic.original_destination_connection_id.hex()
+        except Exception:
+            connection_id = None
+        peer: Optional[str] = None
+        if connection_id is not None and self.server_state is not None:
+            observation = self.server_state.connections.get(connection_id)
+            if observation is not None and observation.last_peer_ip is not None:
+                peer = f"{observation.last_peer_ip}:{observation.last_peer_port}"
+        ticket_store.record_handshake(
+            kind="resumption" if event.session_resumed else "full",
+            session_resumed=event.session_resumed,
+            ticket_id=self.presented_ticket_id,
+            connection_id=connection_id,
+            peer=peer,
+            alpn=event.alpn_protocol,
+            early_data_accepted=event.early_data_accepted,
+        )
 
     def datagram_received(self, data: bytes, addr: tuple[Any, ...]) -> None:
         super().datagram_received(data, addr)
         if self.server_state is not None:
             self.server_state.observe_quic(self._quic, addr)
+
+
+def _observed_protocol_factory(state: ServerState):
+    def _factory(*args: Any, **kwargs: Any) -> "ObservedQuicProtocol":
+        return ObservedQuicProtocol(*args, state=state, **kwargs)
+
+    return _factory
+
+
+def _issue_ticket(ticket: Any) -> None:
+    # aioquic calls this at the end of every full handshake; TicketStore
+    # persists it atomically so it survives a receiver restart.
+    ticket_store.issue(ticket)
+
+
+def _fetch_ticket(identity: bytes) -> Any:
+    # Synchronous aioquic callback: return None on used/expired/unknown so the
+    # TLS stack falls back to a full handshake in the same connection attempt.
+    return ticket_store.fetch(identity)
 
 
 async def handle_upload_stream(
@@ -451,12 +535,7 @@ def stream_handler_factory(state: ServerState):
     return _spawn_handler
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    cert_path, key_path = ensure_self_signed_cert(
-        DATA_DIR / "certs" / "server.pem",
-        DATA_DIR / "certs" / "server-key.pem",
-    )
+def build_quic_configuration(cert_path: Path, key_path: Path) -> QuicConfiguration:
     configuration = QuicConfiguration(
         is_client=False,
         alpn_protocols=[ALPN_PROTOCOL],
@@ -464,14 +543,34 @@ async def lifespan(app: FastAPI):
         max_stream_data=64 * 1024 * 1024,
     )
     configuration.load_cert_chain(cert_path, key_path)
-    quic_server = await serve(
+    return configuration
+
+
+async def start_quic_listener(
+    app: FastAPI, configuration: QuicConfiguration
+) -> Any:
+    return await serve(
         QUIC_HOST,
         QUIC_PORT,
         configuration=configuration,
-        create_protocol=functools.partial(ObservedQuicProtocol, state=server_state),
+        create_protocol=_observed_protocol_factory(server_state),
         stream_handler=stream_handler_factory(server_state),
+        session_ticket_handler=_issue_ticket,
+        session_ticket_fetcher=_fetch_ticket,
     )
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    cert_path, key_path = ensure_self_signed_cert(
+        DATA_DIR / "certs" / "server.pem",
+        DATA_DIR / "certs" / "server-key.pem",
+    )
+    configuration = build_quic_configuration(cert_path, key_path)
+    quic_server = await start_quic_listener(app, configuration)
     app.state.quic_server = quic_server
+    app.state.quic_configuration = configuration
+    app.state.quic_restarting = False
     yield
     quic_server.close()
 
@@ -515,6 +614,82 @@ async def get_drill(drill_id: str) -> Dict[str, Any]:
     observation = server_state.observation_for_drill(drill)
     snapshot["peer"] = observation.snapshot() if observation else None
     return snapshot
+
+
+# ---------------------------------------------------------------------------
+# Session-ticket drill endpoints (handshake-only; uploads are untouched)
+# ---------------------------------------------------------------------------
+
+
+@app.get("/tickets")
+async def list_tickets() -> Dict[str, Any]:
+    return ticket_store.snapshot()
+
+
+@app.get("/tickets/{ticket_id}")
+async def get_ticket(ticket_id: str) -> Dict[str, Any]:
+    record = ticket_store.get(ticket_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="ticket not found")
+    return record.snapshot()
+
+
+@app.post("/tickets/{ticket_id}/expire")
+async def expire_ticket(ticket_id: str) -> Dict[str, Any]:
+    try:
+        record = ticket_store.expire_ticket(ticket_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="ticket not found")
+    return record.snapshot()
+
+
+@app.post("/tickets/clear")
+async def clear_tickets() -> Dict[str, Any]:
+    removed = ticket_store.revoke_all()
+    return {"ok": True, "removed": removed}
+
+
+@app.get("/handshakes")
+async def list_handshakes(limit: int = 50) -> Dict[str, Any]:
+    limit = max(1, min(limit, 200))
+    return {"handshakes": ticket_store.list_handshakes(limit=limit)}
+
+
+@app.post("/quic/restart")
+async def restart_quic_listener() -> Dict[str, Any]:
+    """Tear down and re-bind the QUIC listener inside this process.
+
+    The FastAPI control plane keeps running and the ticket store file is on
+    disk, so issued tickets and their used/unused state survive this restart.
+    In Docker Compose the web orchestrator normally restarts the whole
+    container through the Docker API instead; this endpoint is the local /
+    fallback path and is also used by the self-contained E2E check.
+    """
+    if getattr(app.state, "quic_restarting", False):
+        raise HTTPException(status_code=409, detail="quic restart already in progress")
+    global listener_restart_count
+    app.state.quic_restarting = True
+    started_at = time.time()
+    old_server = app.state.quic_server
+    configuration: QuicConfiguration = app.state.quic_configuration
+    try:
+        old_server.close()
+        # Let the event loop close the bound UDP socket before re-binding.
+        await asyncio.sleep(0.15)
+        new_server = await start_quic_listener(app, configuration)
+        app.state.quic_server = new_server
+    finally:
+        app.state.quic_restarting = False
+    listener_restart_count += 1
+    return {
+        "ok": True,
+        "restarted_at": time.time(),
+        "duration_ms": int((time.time() - started_at) * 1000),
+        "listener_restart_count": listener_restart_count,
+        "process_restart_count": ticket_store.restart_count,
+        "tickets_on_disk": len(ticket_store.records),
+        "mode": "in_process",
+    }
 
 
 if __name__ == "__main__":
